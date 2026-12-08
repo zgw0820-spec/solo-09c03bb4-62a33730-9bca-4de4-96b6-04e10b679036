@@ -70,8 +70,13 @@
       <button class="primary" onclick="concurrent()">两工位并发换同一旧号</button>
       <button onclick="restartSvc()">重启服务（续办演示）</button>
       <button class="danger" onclick="tornExit()">模拟半写退出</button>
+      <button class="danger" onclick="armFault('short_write')">模拟短写（下一单）</button>
+      <button class="danger" onclick="armFault('sync_fail')">模拟同步失败（下一单）</button>
+      <button onclick="recoverStorage()">存储恢复·核查续办</button>
       <button onclick="refresh()">刷新状态</button>
-      <span class="mut">提示：并发按钮会用 A、B 两个单号同时提交 A 栏的旧封签号；重启/半写依赖 Docker restart 策略自动拉起。</span>
+      <span class="mut">提示：并发按钮会用 A、B 两个单号同时提交 A 栏的旧封签号；重启/半写依赖 Docker restart 策略自动拉起。
+        “模拟短写/同步失败”对下一笔换签生效：短写确认未入账可原单重试；同步失败单转待核查、新签暂扣，
+        点“存储恢复·核查续办”或重启服务核定。</span>
     </div>
     <div class="log" id="logOps"></div>
   </div>
@@ -88,8 +93,8 @@
   </div>
 
   <div class="card">
-    <h2>换签单台账（含重启找回的）</h2>
-    <table id="tblOrders"><thead><tr><th>单号</th><th>仪表</th><th>旧封签(作废)</th><th>新封签</th><th>WAL序号</th><th>时间</th></tr></thead><tbody></tbody></table>
+    <h2>换签单台账（含重启找回的与待核查的）</h2>
+    <table id="tblOrders"><thead><tr><th>单号</th><th>仪表</th><th>旧封签(作废)</th><th>新封签</th><th>WAL序号</th><th>状态</th><th>时间</th></tr></thead><tbody></tbody></table>
   </div>
 </main>
 <script>
@@ -114,7 +119,7 @@ function log(elId, cls, text){
 function fmtRes(st, r){
   const b = r.body;
   let s = `[${r.status}] ${b.status||''} ${b.message||''}`;
-  if (b.new_seal) s += ` 新号=${b.new_seal}`;
+  if (b.new_seal) s += ` 新号=${b.new_seal}` + (b.tentative ? '（拟定·暂扣待核查）' : '');
   if (b.replaced_by) s += ` (被单 ${b.replaced_by} 换出为 ${b.new_seal})`;
   if (b.existing) s += ` (原单填的是 ${b.existing.old_seal} -> ${b.existing.new_seal})`;
   s += `\n等锁 ${b.wait_ms}ms / 全程 ${b.total_ms}ms / 本单WAL同步 ${b.wal_synced}次`;
@@ -127,7 +132,7 @@ async function doReplace(st, opt={}){
   const t0 = performance.now();
   try {
     const r = await jfetch('POST','/api/replace',{order_no:order, old_seal:seal, simulate_crash:!!opt.crash});
-    const cls = r.status===200 ? (r.body.replayed?'warn':'ok') : (r.status===409?'warn':'err');
+    const cls = r.status===200 ? (r.body.replayed?'warn':'ok') : (r.status===404?'err':'warn');
     log('log'+st, cls, fmtRes(st, r));
     refresh();
     return r;
@@ -179,21 +184,48 @@ async function tornExit(){
   else log('logOps','err','等待超时：服务未自动拉起');
 }
 
+async function armFault(mode){
+  await jfetch('POST','/admin/fault',{mode});
+  const name = mode==='short_write' ? '短写（只写半条帧、续写失败）' : '同步失败（fsync 报错）';
+  log('logOps','warn',`已布防「${name}」，对下一笔换签生效——请到工位提交一单观察：\n` +
+    (mode==='short_write'
+      ? '预期：回执明确“确认未入账”，不占新签，可用原单重试成功。'
+      : '预期：回执“待核查”，新签暂扣，新换签暂停（已确认单仍可查）；再点“存储恢复·核查续办”或重启服务核定。'));
+}
+
+async function recoverStorage(){
+  log('logOps','warn','存储恢复：核查待核查单、清理坏尾、解除故障态…');
+  const r = await jfetch('POST','/admin/storage/recover');
+  const b = r.body;
+  log('logOps', b.fault_after ? 'err' : 'ok',
+    `恢复结果：确认入账[${(b.confirmed||[]).join(',')||'无'}] 确认未入账已释放新签[${(b.released||[]).join(',')||'无'}] ` +
+    `故障态=${b.fault_after||'已解除'}` + (b.error ? ` 错误=${b.error}` : ''));
+  refresh();
+}
+
 async function refresh(){
   try {
     const s = (await jfetch('GET','/api/state')).body;
     lastPid = s.pid;
     const w = s.wal, rc = w.recovery;
     $('walbar').textContent =
-      `WAL：有效记录 ${w.records} 条｜本进程实际同步(fsync) ${w.sync_count} 次｜文件 ${w.size_bytes}B｜` +
+      `WAL：有效记录 ${w.records} 条｜本进程实际同步(fsync) ${w.sync_count} 次｜` +
+      `文件 ${w.size_bytes}B（已确认落盘 ${w.durable_bytes}B）｜` +
       `上次启动重放 ${rc.applied} 条` + (rc.torn ? `｜丢弃半写尾 ${rc.discarded_bytes}B` : '') +
-      (rc.seeded ? '｜本次为首次建库(已播种)' : '') + `｜封签盒余 ${s.pool_remaining} 张`;
+      (rc.seeded ? '｜本次为首次建库(已播种)' : '') + `｜封签盒余 ${s.pool_remaining} 张` +
+      `｜存储：${s.storage_fault ? '故障('+s.storage_fault+')' : '正常'}` +
+      (s.pending.length ? `｜待核查 ${s.pending.length} 单` : '');
     $('tblInst').querySelector('tbody').innerHTML = s.instruments.map(i =>
       `<tr><td>${i.code}</td><td>${i.model}</td><td><b>${i.seal}</b></td></tr>`).join('');
     $('tblPool').querySelector('tbody').innerHTML = s.pool.map(p =>
-      `<tr><td>${p.seal}</td><td>${p.status==='unused'?'<span class="pill ok">未用</span>':'<span class="pill err">已用</span>'}</td></tr>`).join('');
-    $('tblOrders').querySelector('tbody').innerHTML = s.orders.map(o =>
-      `<tr><td>${o.order_no}</td><td>${o.instrument}</td><td>${o.old_seal}</td><td><b>${o.new_seal}</b></td><td>${o.seq}</td><td>${new Date(o.ts*1000).toLocaleString('zh-CN',{hour12:false})}</td></tr>`).join('');
+      `<tr><td>${p.seal}</td><td>${p.status==='unused'?'<span class="pill ok">未用</span>'
+        :(p.status==='reserved'?'<span class="pill warn">暂扣</span>':'<span class="pill err">已用</span>')}</td></tr>`).join('');
+    const orow = (o, pill) =>
+      `<tr><td>${o.order_no}</td><td>${o.instrument}</td><td>${o.old_seal}</td><td><b>${o.new_seal}</b></td>` +
+      `<td>${o.seq}</td><td>${pill}</td><td>${new Date(o.ts*1000).toLocaleString('zh-CN',{hour12:false})}</td></tr>`;
+    $('tblOrders').querySelector('tbody').innerHTML =
+      s.orders.map(o => orow(o, '<span class="pill ok">已确认</span>')).join('') +
+      s.pending.map(o => orow(o, '<span class="pill warn">待核查</span>')).join('');
   } catch(e) {
     $('walbar').textContent = '状态获取失败：' + e;
   }

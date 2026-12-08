@@ -14,7 +14,7 @@ from fastapi import FastAPI
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-from .store import Store
+from .store import FAULT_SHORT_WRITE, FAULT_SYNC_FAIL, Store
 
 DATA_DIR = os.environ.get("DATA_DIR", "data")
 PRESET = os.environ.get("PRESET", "seed/preset.json")
@@ -79,3 +79,25 @@ def torn():
     """模拟半写退出：WAL 尾部留半条帧后崩溃，恢复时应被截断丢弃。"""
     threading.Timer(0.3, store.torn_exit).start()
     return {"ok": True, "message": "进程将在写入半条帧后退出"}
+
+
+class FaultIn(BaseModel):
+    mode: str = Field(pattern=f"^({FAULT_SHORT_WRITE}|{FAULT_SYNC_FAIL}|off)$")
+
+
+@app.post("/admin/fault")
+def fault(inp: FaultIn):
+    """布防一次性落盘故障（对下一笔换签生效），用于可重复复现短写/同步失败：
+
+    - short_write：write 只写半条帧、续写失败 -> 本单确认未入账，可原单重试
+    - sync_fail：帧写全但 fsync 报错 -> 本单待核查，新签暂扣，存储进入故障态
+    - off：撤防
+    """
+    return store.arm_fault(None if inp.mode == "off" else inp.mode)
+
+
+@app.post("/admin/storage/recover")
+def recover():
+    """存储恢复：核查待核查单（帧完整则确认入账，残缺则释放新签）、
+    清理坏尾、解除故障态，之后可续办。"""
+    return store.recover_storage()
