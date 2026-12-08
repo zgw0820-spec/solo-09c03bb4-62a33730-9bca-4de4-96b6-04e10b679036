@@ -1,0 +1,8 @@
+{
+  "instruments": [
+    {"code": "PG-T01", "model": "Y-100 0~1.6MPa", "seal": "SL-1001"},
+    {"code": "PG-T02", "model": "Y-100 0~2.5MPa", "seal": "SL-1002"},
+    {"code": "PG-T03", "model": "Y-100 0~4.0MPa", "seal": "SL-1003"}
+  ],
+  "pool": ["SL-2001", "SL-2002", "SL-2003", "SL-2004"]
+}

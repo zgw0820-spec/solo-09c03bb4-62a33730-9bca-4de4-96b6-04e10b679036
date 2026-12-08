@@ -1,0 +1,12 @@
+services:
+  sealapp:
+    build: .
+    ports:
+      - "8080:8000"
+    environment:
+      DATA_DIR: /data
+      PRESET: /srv/seed/preset.json
+    volumes:
+      # 绑定挂载：WAL 落盘在 ./data/wal.log，重启/换容器后仍在
+      - ./data:/data
+    restart: unless-stopped   # 进程崩溃（含回执丢失/半写演练）后自动拉起

@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>压力表封签换签 · 双工位</title>
+<style>
+  :root { --bd:#d0d7de; --ok:#1a7f37; --warn:#9a6700; --err:#cf222e; --mut:#57606a; }
+  * { box-sizing: border-box; }
+  body { font-family: "PingFang SC","Microsoft YaHei",system-ui,sans-serif; margin:0; background:#f6f8fa; color:#1f2328; }
+  header { background:#0a3069; color:#fff; padding:10px 18px; display:flex; flex-wrap:wrap; gap:14px; align-items:center; }
+  header h1 { font-size:17px; margin:0; }
+  #walbar { font-size:12.5px; background:#ffffff22; border-radius:6px; padding:5px 10px; }
+  main { max-width:1180px; margin:14px auto; padding:0 14px; display:grid; gap:14px; }
+  .row { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+  @media (max-width:860px){ .row { grid-template-columns:1fr; } }
+  .card { background:#fff; border:1px solid var(--bd); border-radius:8px; padding:12px 14px; }
+  .card h2 { font-size:15px; margin:0 0 10px; }
+  label { font-size:12.5px; color:var(--mut); display:block; margin:6px 0 2px; }
+  input { width:100%; padding:7px 9px; border:1px solid var(--bd); border-radius:6px; font-size:14px; font-family:ui-monospace,monospace; }
+  button { cursor:pointer; border:1px solid var(--bd); background:#f6f8fa; border-radius:6px; padding:7px 12px; font-size:13.5px; margin:4px 4px 0 0; }
+  button:hover { background:#eaeef2; }
+  button.primary { background:#1f6feb; border-color:#1f6feb; color:#fff; }
+  button.danger { background:#cf222e; border-color:#cf222e; color:#fff; }
+  .log { margin-top:8px; max-height:210px; overflow:auto; font-family:ui-monospace,monospace; font-size:12px; }
+  .log .e { border-left:3px solid var(--bd); padding:4px 8px; margin:4px 0; background:#f6f8fa; white-space:pre-wrap; word-break:break-all; }
+  .log .e.ok { border-color:var(--ok); } .log .e.warn { border-color:var(--warn); } .log .e.err { border-color:var(--err); }
+  table { border-collapse:collapse; width:100%; font-size:12.5px; }
+  th,td { border:1px solid var(--bd); padding:4px 8px; text-align:left; }
+  th { background:#f6f8fa; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:10px; font-size:11.5px; }
+  .pill.ok { background:#dafbe1; color:var(--ok); } .pill.warn { background:#fff8c5; color:var(--warn); } .pill.err { background:#ffebe9; color:var(--err); }
+  .mut { color:var(--mut); font-size:12px; }
+  #ops { display:flex; flex-wrap:wrap; gap:4px; align-items:center; }
+</style>
+</head>
+<body>
+<header>
+  <h1>压力表封签换签 · 双工位</h1>
+  <div id="walbar">WAL 状态加载中…</div>
+</header>
+<main>
+  <div class="row">
+    <div class="card" id="stA">
+      <h2>工位 A</h2>
+      <label>换签单号</label><input id="orderA" value="JD-A-0001">
+      <label>旧封签号（撕坏的）</label><input id="sealA" value="SL-1001">
+      <div>
+        <button class="primary" onclick="doReplace('A')">换签</button>
+        <button onclick="doReplace('A',{retry:true})">凭原单重试</button>
+        <button onclick="doReplace('A',{crash:true})" class="danger">换签并模拟回执丢失</button>
+      </div>
+      <div class="log" id="logA"></div>
+    </div>
+    <div class="card" id="stB">
+      <h2>工位 B</h2>
+      <label>换签单号</label><input id="orderB" value="JD-B-0001">
+      <label>旧封签号（默认与 A 相同，便于并发演示）</label><input id="sealB" value="SL-1001">
+      <div>
+        <button class="primary" onclick="doReplace('B')">换签</button>
+        <button onclick="doReplace('B',{retry:true})">凭原单重试</button>
+      </div>
+      <div class="log" id="logB"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>联调操作</h2>
+    <div id="ops">
+      <button class="primary" onclick="concurrent()">两工位并发换同一旧号</button>
+      <button onclick="restartSvc()">重启服务（续办演示）</button>
+      <button class="danger" onclick="tornExit()">模拟半写退出</button>
+      <button onclick="refresh()">刷新状态</button>
+      <span class="mut">提示：并发按钮会用 A、B 两个单号同时提交 A 栏的旧封签号；重启/半写依赖 Docker restart 策略自动拉起。</span>
+    </div>
+    <div class="log" id="logOps"></div>
+  </div>
+
+  <div class="row">
+    <div class="card">
+      <h2>仪表当前绑定</h2>
+      <table id="tblInst"><thead><tr><th>仪表编号</th><th>型号</th><th>当前封签</th></tr></thead><tbody></tbody></table>
+    </div>
+    <div class="card">
+      <h2>封签盒（预印号）</h2>
+      <table id="tblPool"><thead><tr><th>封签号</th><th>状态</th></tr></thead><tbody></tbody></table>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>换签单台账（含重启找回的）</h2>
+    <table id="tblOrders"><thead><tr><th>单号</th><th>仪表</th><th>旧封签(作废)</th><th>新封签</th><th>WAL序号</th><th>时间</th></tr></thead><tbody></tbody></table>
+  </div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let lastPid = null;
+
+async function jfetch(method, url, body){
+  const opt = {method, headers:{'Content-Type':'application/json'}};
+  if (body !== undefined) opt.body = JSON.stringify(body);
+  const r = await fetch(url, opt);
+  let j; try { j = await r.json(); } catch { j = {}; }
+  return {status: r.status, body: j};
+}
+
+function log(elId, cls, text){
+  const e = document.createElement('div');
+  e.className = 'e ' + cls;
+  e.textContent = new Date().toLocaleTimeString('zh-CN',{hour12:false}) + '  ' + text;
+  $(elId).prepend(e);
+}
+
+function fmtRes(st, r){
+  const b = r.body;
+  let s = `[${r.status}] ${b.status||''} ${b.message||''}`;
+  if (b.new_seal) s += ` 新号=${b.new_seal}`;
+  if (b.replaced_by) s += ` (被单 ${b.replaced_by} 换出为 ${b.new_seal})`;
+  if (b.existing) s += ` (原单填的是 ${b.existing.old_seal} -> ${b.existing.new_seal})`;
+  s += `\n等锁 ${b.wait_ms}ms / 全程 ${b.total_ms}ms / 本单WAL同步 ${b.wal_synced}次`;
+  return s;
+}
+
+async function doReplace(st, opt={}){
+  const order = $('order'+st).value.trim(), seal = $('seal'+st).value.trim();
+  if (!order || !seal) { log('log'+st,'err','单号和旧封签号都要填'); return null; }
+  const t0 = performance.now();
+  try {
+    const r = await jfetch('POST','/api/replace',{order_no:order, old_seal:seal, simulate_crash:!!opt.crash});
+    const cls = r.status===200 ? (r.body.replayed?'warn':'ok') : (r.status===409?'warn':'err');
+    log('log'+st, cls, fmtRes(st, r));
+    refresh();
+    return r;
+  } catch(e) {
+    // 连接被掐断：多半是 simulate_crash 生效，回执没送到
+    log('log'+st, 'err', `回执未送达（连接中断，耗时 ${Math.round(performance.now()-t0)}ms）——等待服务自动重启后查单…`);
+    await waitUp();
+    const q = await jfetch('GET','/api/orders/'+encodeURIComponent(order));
+    if (q.status===200) log('log'+st,'ok',`重启后凭单号 ${order} 查到盘上记录：新号=${q.body.order.new_seal}（回执虽丢，换签已落盘）`);
+    else log('log'+st,'err',`重启后未查到单 ${order}：${JSON.stringify(q.body)}`);
+    refresh();
+    return null;
+  }
+}
+
+async function concurrent(){
+  const seal = $('sealA').value.trim();
+  $('sealB').value = seal;
+  log('logOps','warn',`并发提交：单 ${$('orderA').value} 与 单 ${$('orderB').value} 同时换 ${seal} …`);
+  const [ra, rb] = await Promise.all([doReplace('A'), doReplace('B')]);
+  const oks = [ra,rb].filter(r => r && r.status===200 && !r.body.replayed).length;
+  log('logOps', oks===1?'ok':'warn', `并发结果：${oks} 单成功（预期 1 单），另一单应显示 already_replaced 并能看到换出的新号`);
+}
+
+async function waitUp(){
+  for (let i=0;i<60;i++){
+    try {
+      const r = await jfetch('GET','/api/health');
+      if (r.status===200 && r.body.ok && r.body.pid !== lastPid) { lastPid = r.body.pid; return true; }
+    } catch(e) {}
+    await new Promise(res=>setTimeout(res,500));
+  }
+  return false;
+}
+
+async function restartSvc(){
+  log('logOps','warn','请求重启服务…（Docker restart 策略会拉起，本地裸跑需手动重启）');
+  try { await jfetch('POST','/admin/kill'); } catch(e) {}
+  const up = await waitUp();
+  if (up) { log('logOps','ok','服务已重启，WAL 已重放，可继续换签'); refresh(); }
+  else log('logOps','err','等待超时：服务未自动拉起（非 Docker 环境请手动重启后点“刷新状态”）');
+}
+
+async function tornExit(){
+  log('logOps','warn','写入半条 WAL 帧后崩溃…重启后应丢弃半写尾记录');
+  try { await jfetch('POST','/admin/torn'); } catch(e) {}
+  const up = await waitUp();
+  if (up) { log('logOps','ok','服务已重启，查看 WAL 状态里的“丢弃半写字节”'); refresh(); }
+  else log('logOps','err','等待超时：服务未自动拉起');
+}
+
+async function refresh(){
+  try {
+    const s = (await jfetch('GET','/api/state')).body;
+    lastPid = s.pid;
+    const w = s.wal, rc = w.recovery;
+    $('walbar').textContent =
+      `WAL：有效记录 ${w.records} 条｜本进程实际同步(fsync) ${w.sync_count} 次｜文件 ${w.size_bytes}B｜` +
+      `上次启动重放 ${rc.applied} 条` + (rc.torn ? `｜丢弃半写尾 ${rc.discarded_bytes}B` : '') +
+      (rc.seeded ? '｜本次为首次建库(已播种)' : '') + `｜封签盒余 ${s.pool_remaining} 张`;
+    $('tblInst').querySelector('tbody').innerHTML = s.instruments.map(i =>
+      `<tr><td>${i.code}</td><td>${i.model}</td><td><b>${i.seal}</b></td></tr>`).join('');
+    $('tblPool').querySelector('tbody').innerHTML = s.pool.map(p =>
+      `<tr><td>${p.seal}</td><td>${p.status==='unused'?'<span class="pill ok">未用</span>':'<span class="pill err">已用</span>'}</td></tr>`).join('');
+    $('tblOrders').querySelector('tbody').innerHTML = s.orders.map(o =>
+      `<tr><td>${o.order_no}</td><td>${o.instrument}</td><td>${o.old_seal}</td><td><b>${o.new_seal}</b></td><td>${o.seq}</td><td>${new Date(o.ts*1000).toLocaleString('zh-CN',{hour12:false})}</td></tr>`).join('');
+  } catch(e) {
+    $('walbar').textContent = '状态获取失败：' + e;
+  }
+}
+refresh();
+</script>
+</body>
+</html>
